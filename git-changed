@@ -173,6 +173,7 @@ _ = parser.add_argument(
     '-i',
     '--ignore-files',
     action='append',
+    default=[],
     help='Ignore files for change detection',
 )
 
@@ -212,7 +213,7 @@ def run_git(*args: str, cwd: Path) -> str:
         check=True,
         cwd=cwd,
     )
-    return result.stdout.strip()
+    return result.stdout.rstrip('\n')
 
 
 def find_repos(root: Path) -> Iterator[Path]:
@@ -388,43 +389,40 @@ class GitRepo:
 
         return any(path.match(pattern) for pattern in args.ignore_files)
 
-    def _has_ignored_file(self, zero_delimited_results: str) -> bool:
-        entries = zero_delimited_results.split('\0')
+    def _status_entries(self) -> list[tuple[str, list[str]]]:
+        """Return (status, filenames) for each entry of `git status`.
+
+        Renames and copies list the destination and then the source path.
+        """
+        output = run_git('status', '--porcelain=v1', '-z', cwd=self.path)
+        log.debug('Status in %s: %r', self.path, output)
+
+        fields = output.split('\0')
+        entries: list[tuple[str, list[str]]] = []
         index = 0
-
-        while index < len(entries):
-            entry = entries[index]
+        while index < len(fields):
+            entry = fields[index]
             index += 1
-
             if not entry:
                 continue
 
-            status, filename = entry.strip().split(' ', maxsplit=2)
+            # entry is "XY <path>"; the path may contain spaces
+            status, filenames = entry[:2], [entry[3:]]
+            if ('R' in status or 'C' in status) and index < len(fields):
+                filenames.append(fields[index])
+                index += 1
+            entries.append((status, filenames))
+        return entries
 
-            # In porcelain v1 -z output, renames and copies include the
-            # destination path first, followed by the source path.
-            filenames = [filename]
-            if 'R' in status or 'C' in status:
-                if index < len(entries) and entries[index]:
-                    filenames.append(entries[index])
-                    index += 1
-
-            if not all(self._is_ignored_file(name) for name in filenames):
-                return True
-
-        return False
+    def _has_unignored_entry(self, entries: list[tuple[str, list[str]]]) -> bool:
+        """Return whether any entry has a path not matched by an ignore pattern."""
+        return any(not all(self._is_ignored_file(name) for name in names) for _, names in entries)
 
     @cached_property
     def changed(self) -> StatusResult:
         """Check whether the repository has non-ignored uncommitted changes."""
         try:
-            output = run_git('status', '--porcelain=v1', '-z', cwd=self.path)
-            log.debug('Changed status in %s: %r', self.path, output)
-
-            if not args.ignore_files:
-                return bool(output)
-            return self._has_ignored_file(output)
-
+            return self._has_unignored_entry(self._status_entries())
         except subprocess.CalledProcessError:
             log.warning(
                 'Failed to check status of repository at %s',
@@ -482,14 +480,10 @@ class GitRepo:
 
     @cached_property
     def untracked(self) -> StatusResult:
-        """Check if the repository has untracked files."""
+        """Check if the repository has non-ignored untracked files."""
         try:
-            output = run_git('status', '--porcelain=v1', '-z', cwd=self.path)
-            log.debug(f'Untracked files in {self.path}: {output}')
-
-            if not args.ignore_files:
-                return bool(output)
-            return self._has_ignored_file(output)
+            entries = [entry for entry in self._status_entries() if entry[0] == '??']
+            return self._has_unignored_entry(entries)
         except subprocess.CalledProcessError:
             log.warning(f'Failed to check untracked files in repository at {self.path}')
             return ResultError('git')
