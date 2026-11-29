@@ -287,21 +287,20 @@ def _clean(settings: _Settings, links: Mapping[str, _Link], /, *, dry_run: bool)
 
 def _status(links: Mapping[str, _Link], /) -> None:
     path_width = max((cell_len(str(link.path)) for link in links.values()), default=0)
-    state_width = max(map(len, _State))
     for name in sorted(links):
         link = links[name]
         path = str(link.path)
         state = link.state()
-        label = f'{state:<{state_width}}  {path}'
         if state in (_State.LOCAL, _State.STORE, _State.NIX):
             padding = ' ' * (path_width - cell_len(path))
             _report(
-                f'{label}{padding} ',
+                f'{path}{padding} ',
                 state.styled_target(_raw_target(link.path)),
                 style='',
                 stderr=False,
             )
         else:
+            label = f'{state}  {path}'
             print(label)
 
 
