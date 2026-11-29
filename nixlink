@@ -13,7 +13,8 @@ import os
 import stat
 import subprocess
 import sys
-from enum import Enum, StrEnum, auto
+from enum import StrEnum
+from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Annotated, Final, Never, override
@@ -22,11 +23,15 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 try:
+    from rich.cells import cell_len
     from rich.console import Console
+    from rich.text import Text
 except ModuleNotFoundError as error:
     if error.name != 'rich':
         raise
     Console = None
+    Text = None
+    cell_len = len
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -57,16 +62,25 @@ in map files [ "common" "home" "work" ]
 """
 
 
+type _MessagePart = str | tuple[str, str]
+
+
+def _plain_text(parts: tuple[_MessagePart, ...], /) -> str:
+    return ''.join(part if isinstance(part, str) else part[0] for part in parts)
+
+
 class _NixlinkError(Exception):
-    pass
+    def __init__(self, *parts: _MessagePart) -> None:
+        super().__init__(_plain_text(parts))
+        self.parts = parts
 
 
-def _report(message: str, /, *, style: str = 'green') -> None:
-    if Console is None:
-        print(message, file=sys.stderr)
+def _report(*parts: _MessagePart, style: str = 'green', stderr: bool = True) -> None:
+    if Console is None or Text is None:
+        print(_plain_text(parts), file=sys.stderr if stderr else sys.stdout)
         return
-    console = Console(stderr=True, markup=False, highlight=False, emoji=False)
-    console.print(message, style=style, soft_wrap=True)
+    console = Console(stderr=stderr)
+    console.print(Text.assemble(*parts, style=style), soft_wrap=True)
 
 
 class _Settings(BaseSettings):
@@ -91,7 +105,8 @@ class _Settings(BaseSettings):
     def stash(self) -> Path:
         return self.home / '.cache/nixlink/links.txt'
 
-    def store_target(self, destination: Path, /) -> Path:
+    @cached_property
+    def _active_home_files(self) -> Path:
         state_home = self.xdg_state_home or self.home / '.local/state'
         generation = state_home / 'home-manager/gcroots/current-home'
         # Home Manager resolves home-files, then appends the destination verbatim
@@ -101,26 +116,62 @@ class _Settings(BaseSettings):
             message = f'Cannot find the active Home Manager files at {generation}/home-files'
             raise _NixlinkError(message) from error
         if not files.is_relative_to(_NIX_ROOT.resolve()):
-            message = f'The active Home Manager files resolve outside {_NIX_ROOT}: {files}'
-            raise _NixlinkError(message)
-        target = files / destination.relative_to(self.home)
+            message = f'The active Home Manager files resolve outside {_NIX_ROOT}: '
+            raise _NixlinkError(message, _styled_target(generation / 'home-files', str(files)))
+        return files
+
+    def store_target(self, destination: Path, /) -> Path:
+        target = self._active_home_files / destination.relative_to(self.home)
         if not (target.is_symlink() or target.is_file()):
             message = f'The active Home Manager generation has no file link for {destination}'
             raise _NixlinkError(message)
         return target
 
 
-class _State(Enum):
-    MISSING = auto()
-    NIX = auto()
-    LOCAL = auto()
-    OCCUPIED = auto()
+class _State(StrEnum):
+    MISSING = 'missing'
+    STORE = 'store'
+    NIX = 'nix-managed'
+    LOCAL = 'local'
+    OCCUPIED = 'not a symlink'
+
+    def styled_target(self, target: str, /) -> tuple[str, str]:
+        return target, 'cyan' if self is _State.STORE else 'magenta'
+
+
+def _points_into(target: Path, root: Path, /) -> bool:
+    # A Home Manager link under /nix can itself point outside the store
+    resolved_root = root.resolve()
+    return (
+        target.is_relative_to(root)
+        or target.is_relative_to(resolved_root)
+        or target.resolve().is_relative_to(resolved_root)
+    )
+
+
+def _target_state(target: Path, /) -> _State:
+    if '..' in target.parts:
+        # Resolve traversal while preserving a deployed symlink at the final component
+        target = target.resolve() if target.name == '..' else target.parent.resolve() / target.name
+    if _points_into(target, _NIX_ROOT / 'store'):
+        return _State.STORE
+    return _State.NIX if _points_into(target, _NIX_ROOT) else _State.LOCAL
+
+
+def _styled_target(link: Path, target: str, /) -> tuple[str, str]:
+    return _target_state(link.parent / target).styled_target(target)
 
 
 class _Link(BaseModel):
     model_config = ConfigDict(frozen=True, extra='forbid')
     path: Path
     source: Path | None
+
+    def local_target(self) -> Path:
+        if self.source is None or not self.source.exists():
+            message = f'No local checkout source exists for {self.path}'
+            raise _NixlinkError(message)
+        return self.source
 
     def state(self) -> _State:
         try:
@@ -129,14 +180,7 @@ class _Link(BaseModel):
             return _State.MISSING
         if not stat.S_ISLNK(mode):
             return _State.OCCUPIED
-        target = self.path.parent / self.path.readlink()
-        # A Home Manager link under /nix can itself point outside the store
-        nix = _NIX_ROOT.resolve()
-        if target.is_relative_to(_NIX_ROOT) or target.is_relative_to(nix):
-            return _State.NIX
-        if target.resolve().is_relative_to(nix):
-            return _State.NIX
-        return _State.LOCAL
+        return _target_state(self.path.parent / self.path.readlink())
 
 
 def _relative_path(value: str | Path, /) -> Path:
@@ -199,7 +243,12 @@ def _warn_if_dirty(path: Path, /) -> None:
             ['git', '--no-optional-locks', '-C', target, 'status', '--porcelain'],  # noqa: S607
         )
         if status:
-            _report(f'Warning: {target} has uncommitted changes', style='yellow')
+            _report(
+                'Warning: ',
+                _styled_target(path, str(target)),
+                ' has uncommitted changes',
+                style='yellow',
+            )
 
 
 def _set_target(path: Path, target: str, state: _State, /, *, dry_run: bool) -> None:
@@ -210,7 +259,7 @@ def _set_target(path: Path, target: str, state: _State, /, *, dry_run: bool) -> 
         return
     if state is _State.LOCAL:
         _warn_if_dirty(path)
-    _report(f'Link {path} -> {target}')
+    _report(f'Link {path} -> ', _styled_target(path, target))
     if dry_run:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -224,13 +273,36 @@ def _set_target(path: Path, target: str, state: _State, /, *, dry_run: bool) -> 
             replacement.replace(path)
 
 
-def _clean(links: Mapping[str, _Link], /, *, dry_run: bool) -> None:
-    for link in links.values():
-        if link.state() is _State.LOCAL:
-            _warn_if_dirty(link.path)
-            _report(f'Remove {link.path} -> {link.path.readlink()}')
-            if not dry_run:
-                link.path.unlink()
+def _clean(settings: _Settings, links: Mapping[str, _Link], /, *, dry_run: bool) -> None:
+    # Check that every override has a deployed target before replacing any links
+    targets = {
+        link: settings.store_target(link.path)
+        for link in links.values()
+        if link.state() is _State.LOCAL
+    }
+    for link, target in targets.items():
+        if (state := link.state()) is _State.LOCAL:
+            _set_target(link.path, str(target), state, dry_run=dry_run)
+
+
+def _status(links: Mapping[str, _Link], /) -> None:
+    path_width = max((cell_len(str(link.path)) for link in links.values()), default=0)
+    state_width = max(map(len, _State))
+    for name in sorted(links):
+        link = links[name]
+        path = str(link.path)
+        state = link.state()
+        label = f'{state:<{state_width}}  {path}'
+        if state in (_State.LOCAL, _State.STORE, _State.NIX):
+            padding = ' ' * (path_width - cell_len(path))
+            _report(
+                f'{label}{padding} ',
+                state.styled_target(_raw_target(link.path)),
+                style='',
+                stderr=False,
+            )
+        else:
+            print(label)
 
 
 def _read_stash(stash: Path, links: Mapping[str, _Link], /) -> dict[str, str]:
@@ -287,8 +359,13 @@ def _pop(stash: Path, links: Mapping[str, _Link], /, *, dry_run: bool) -> bool:
         if state is _State.LOCAL:
             if link.path.resolve() == (link.path.parent / target).resolve():
                 continue
-            message = f'{link.path} points to {link.path.readlink()}, but the stash holds {target}'
-            raise _NixlinkError(message)
+            parts = (
+                f'{link.path} points to ',
+                state.styled_target(_raw_target(link.path)),
+                ', but the stash holds ',
+                _styled_target(link.path, target),
+            )
+            raise _NixlinkError(*parts)
         _set_target(link.path, target, state, dry_run=dry_run)
     _report(f'Remove restored stash {stash}')
     if not dry_run:
@@ -301,6 +378,7 @@ class _Action(StrEnum):
     STORE = 'store'
     TOGGLE = 'toggle'
     CLEAN = 'clean'
+    STATUS = 'status'
     PUSH = 'push'
     POP = 'pop'
 
@@ -344,7 +422,8 @@ def _command() -> _Command:
     ):
         command = commands.add_parser(action, help=help_text)
         command.add_argument('name', help='module name or path relative to your home directory')
-    commands.add_parser(_Action.CLEAN, help='remove local symlinks before a rebuild')
+    commands.add_parser(_Action.CLEAN, help='restore all local overrides to the active generation')
+    commands.add_parser(_Action.STATUS, help='show the state and target of each configured link')
     stash = commands.add_parser(
         'stash',
         parents=[stash_options],
@@ -383,8 +462,10 @@ def _run(settings: _Settings, command: _Command, /, *, dry_run: bool) -> int:
     links = _configured_links(settings)
     had_stashed_links = False
     match command.action:
+        case _Action.STATUS:
+            _status(links)
         case _Action.CLEAN:
-            _clean(links, dry_run=dry_run)
+            _clean(settings, links, dry_run=dry_run)
         case _Action.PUSH:
             had_stashed_links = _push(settings.stash, links, dry_run=dry_run)
         case _Action.POP:
@@ -399,11 +480,8 @@ def _run(settings: _Settings, command: _Command, /, *, dry_run: bool) -> int:
                 command.action is _Action.TOGGLE and state is _State.LOCAL
             ):
                 target = settings.store_target(link.path)
-            elif link.source is not None and link.source.exists():
-                target = link.source
             else:
-                message = f'No local checkout source exists for {link.path}'
-                raise _NixlinkError(message)
+                target = link.local_target()
             _set_target(link.path, str(target), state, dry_run=dry_run)
     return 2 if command.exit_code and had_stashed_links else 0
 
@@ -411,9 +489,11 @@ def _run(settings: _Settings, command: _Command, /, *, dry_run: bool) -> int:
 def main() -> int:
     command = _command()
     settings = _Settings()
-    if command.dry_run or settings.dry_run:
-        _report('Dry run', style='cyan')
-        return _run(settings, command, dry_run=True)
+    dry_run = command.dry_run or settings.dry_run
+    if dry_run:
+        _report('Dry run', style='dim')
+    if dry_run or command.action is _Action.STATUS:
+        return _run(settings, command, dry_run=dry_run)
     cache = settings.stash.parent
     cache.mkdir(parents=True, exist_ok=True)
     with (cache / 'lock').open('a', encoding='utf-8') as lock:
@@ -424,9 +504,11 @@ def main() -> int:
 if __name__ == '__main__':
     try:
         sys.exit(main())
+    except _NixlinkError as error:
+        details = error.parts
     except subprocess.CalledProcessError as error:
-        reason = f'{error.cmd[0]} exited with status {error.returncode}'
-    except (_NixlinkError, OSError, ValidationError) as error:
-        reason = str(error)
-    _report(f'nixlink: {reason}', style='bold red')
+        details = (f'{error.cmd[0]} exited with status {error.returncode}',)
+    except (OSError, ValidationError) as error:
+        details = (str(error),)
+    _report('nixlink: ', *details, style='bold red')
     sys.exit(1)
