@@ -1,100 +1,432 @@
-#!/bin/bash
+#!/usr/bin/env python3
+# Copyright 2026 David Reis
+# /// script
+# requires-python = ">=3.14"
+# dependencies = ["pydantic>=2,<3", "pydantic-settings>=2,<3", "rich"]
+# ///
+"""Manage local overrides for Home Manager file links."""
 
-# shellcheck source=../dotinc/entrypoint.sh
-. "${HOME}/.local/shell-include/entrypoint.sh"
+import argparse
+import fcntl
+import json
+import os
+import stat
+import subprocess
+import sys
+from enum import Enum, StrEnum, auto
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Annotated, Final, Never, override
 
-_usage() {
-    _fatal "Usage: $0 <module>"
-}
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
-if [ "$#" -ne 1 ]; then
-    _usage
-fi
+try:
+    from rich.console import Console
+except ModuleNotFoundError as error:
+    if error.name != 'rich':
+        raise
+    Console = None
 
-MODULE="$1"
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
-SOURCE_ROOT="${HOME}/src/dre/dotfiles"
-SOURCE="${SOURCE_ROOT}/${MODULE}"
-NIX_ROOT="/nix/"
-NIXCONFS=(
-    "${HOME}/src/dre/dotfiles/nix/home/conf/common/files/dotconf.nix"
-    "${HOME}/src/dre/dotfiles/nix/home/conf/home/files/dotconf.nix"
-    "${HOME}/src/dre/dotfiles/nix/home/conf/work/files/dotconf.nix"
-)
+_NIX_ROOT: Final = Path('/nix')
+_FILE_SOURCES: Final = """
+{ root }:
+let
+  inputs = builtins.mapAttrs (name: _: root + "/" + name) (import (root + "/nix/flake.nix")).inputs;
+  context = {
+    inherit inputs;
+    config = throw "This source needs the Home Manager configuration";
+    sysInfo = throw "This source needs the host configuration";
+  };
+  files = profile:
+    let
+      declarations = import (root + "/nix/home/conf/" + profile + "/files/dotconf.nix") context;
+      names = builtins.filter (name: declarations.${name} ? source)
+        (builtins.attrNames declarations);
+      entry = name:
+        let source = builtins.tryEval declarations.${name}.source;
+        in {
+          inherit name;
+          value = if source.success && builtins.isString source.value then source.value else null;
+        };
+    in builtins.listToAttrs (map entry names);
+in map files [ "common" "home" "work" ]
+"""
 
-_rmlink() {
-    local LINK="$1"
-    local TARGET="$2"
-    (
-        if [ ! -e "${TARGET}" ]; then
-            _warn "Skipping change check for '${TARGET}' - target does not exist"
-            return
-        fi
-        if [ ! -d "${TARGET}" ]; then
-            _info "Skipping change check for '${TARGET}' - target is not a directory"
-            return
-        fi
-        cd "${TARGET}" 2>/dev/null || {
-            _warn "Failed to change directory to '${TARGET}'"
-            return
-        }
-        if [ ! -d ".git" ]; then
-            _info "Skipping change check for '${TARGET}' - target is not a git repository"
-            return
-        fi
-        if [ -n "$(git status --porcelain)" ]; then
-            _warn "Directory '${TARGET}' has uncommitted changes!"
-        fi
-    )
-    _info "Removing link for '${LINK}'"
-    if [ "${DRY_RUN}" = "true" ]; then
-        _info "Dry run enabled - skipping actual removal"
+
+class _NixlinkError(Exception):
+    pass
+
+
+def _report(message: str, /, *, style: str = 'green') -> None:
+    if Console is None:
+        print(message, file=sys.stderr)
         return
-    fi
-    rm "${LINK}"
-}
+    console = Console(stderr=True, markup=False, highlight=False, emoji=False)
+    console.print(message, style=style, soft_wrap=True)
 
-if [ "${MODULE}" = "clean" ]; then
-    _info "Cleaning all linked modules"
-    while IFS= read -r line; do
-        # Include dangling symlinks
-        if [ ! -L "${HOME}/${line}" ]; then
-            _warn "Skipping '${line}' - not a symlink"
-            continue
-        fi
-        LINK="${HOME}/${line}"
-        TARGET="$(realpath -m -- "${LINK}")"
-        if [ -z "${TARGET}" ]; then
-            _warn "Skipping '${line}' - failed to resolve link target"
-            continue
-        fi
-        if [[ "$(readlink -- "${LINK}")" != "${NIX_ROOT}"* && "${TARGET}" != "${NIX_ROOT}"* ]]; then
-            _rmlink "${LINK}" "${TARGET}"
-        else
-            _info "Skipping '${line}' - link is managed through Nix"
-            continue
-        fi
-    done < <(
-        /usr/bin/sed -nE 's/^[[:space:]]*"([^"]+)"\.source[[:space:]]*=.*/\1/p' "${NIXCONFS[@]}"
+
+class _Settings(BaseSettings):
+    model_config = SettingsConfigDict(frozen=True, extra='forbid', env_ignore_empty=True)
+    home: Path = Field(default_factory=Path.home)
+    xdg_state_home: Path | None = None
+    dry_run: bool = False
+
+    @field_validator('home', 'xdg_state_home')
+    @classmethod
+    def _absolute_directory(cls, value: Path | None) -> Path | None:
+        if value is not None and not value.is_absolute():
+            message = f'Expected an absolute directory, got {value}'
+            raise ValueError(message)
+        return value
+
+    @property
+    def checkout(self) -> Path:
+        return self.home / 'src/dre/dotfiles'
+
+    @property
+    def stash(self) -> Path:
+        return self.home / '.cache/nixlink/links.txt'
+
+    def store_target(self, destination: Path, /) -> Path:
+        state_home = self.xdg_state_home or self.home / '.local/state'
+        generation = state_home / 'home-manager/gcroots/current-home'
+        # Home Manager resolves home-files, then appends the destination verbatim
+        try:
+            files = (generation / 'home-files').resolve(strict=True)
+        except FileNotFoundError as error:
+            message = f'Cannot find the active Home Manager files at {generation}/home-files'
+            raise _NixlinkError(message) from error
+        if not files.is_relative_to(_NIX_ROOT.resolve()):
+            message = f'The active Home Manager files resolve outside {_NIX_ROOT}: {files}'
+            raise _NixlinkError(message)
+        target = files / destination.relative_to(self.home)
+        if not (target.is_symlink() or target.is_file()):
+            message = f'The active Home Manager generation has no file link for {destination}'
+            raise _NixlinkError(message)
+        return target
+
+
+class _State(Enum):
+    MISSING = auto()
+    NIX = auto()
+    LOCAL = auto()
+    OCCUPIED = auto()
+
+
+class _Link(BaseModel):
+    model_config = ConfigDict(frozen=True, extra='forbid')
+    path: Path
+    source: Path | None
+
+    def state(self) -> _State:
+        try:
+            mode = self.path.lstat().st_mode
+        except FileNotFoundError:
+            return _State.MISSING
+        if not stat.S_ISLNK(mode):
+            return _State.OCCUPIED
+        target = self.path.parent / self.path.readlink()
+        # A Home Manager link under /nix can itself point outside the store
+        nix = _NIX_ROOT.resolve()
+        if target.is_relative_to(_NIX_ROOT) or target.is_relative_to(nix):
+            return _State.NIX
+        if target.resolve().is_relative_to(nix):
+            return _State.NIX
+        return _State.LOCAL
+
+
+def _relative_path(value: str | Path, /) -> Path:
+    path = Path(value)
+    if not path.parts or path.is_absolute() or '..' in path.parts:
+        message = f'Expected a path within its directory, got {value!r}'
+        raise _NixlinkError(message)
+    return path
+
+
+def _checkout_source(source: Path | None, checkout: Path, /) -> Path | None:
+    if source is None or not source.is_relative_to(checkout):
+        return None
+    return checkout / _relative_path(source.relative_to(checkout))
+
+
+def _configured_links(settings: _Settings, /) -> dict[str, _Link]:
+    """Evaluate the local declarations with each flake input pointing at its checkout."""
+    # Fixed Nix expression with the checkout passed as a string argument
+    output = subprocess.check_output(  # noqa: S603
+        [  # noqa: S607
+            'nix-instantiate',
+            '--store',
+            'dummy://',
+            '--eval',
+            '--strict',
+            '--json',
+            '--argstr',
+            'root',
+            str(settings.checkout),
+            '--expr',
+            _FILE_SOURCES,
+        ],
     )
-    exit 0
-fi
+    profiles = TypeAdapter(list[dict[str, Path | None]]).validate_json(output)
+    links: dict[str, _Link] = {}
+    for profile in profiles:
+        for name, source in profile.items():
+            destination = _relative_path(name)
+            link = _Link(
+                path=settings.home / destination,
+                source=_checkout_source(source, settings.checkout),
+            )
+            if links.setdefault(str(destination), link) != link:
+                message = f'Profiles declare conflicting sources for {destination}'
+                raise _NixlinkError(message)
+    return links
 
-if [ ! -d "${SOURCE}" ]; then
-    _fatal "Module '${MODULE}' does not exist at '${SOURCE}'"
-fi
 
-TARGET_SOURCE_EXPR="\"\${inputs.${MODULE}}\""
-TARGET_DIR="${HOME}/$(/usr/bin/grep -F "${TARGET_SOURCE_EXPR}" "${NIXCONFS[@]}" | /usr/bin/grep -oE '"[a-zA-Z0-9./_-]+"\.source' | cut -d '"' -f 2)"
+def _raw_target(path: Path, /) -> str:
+    # Preserve the symlink text, including trailing slashes that pathlib drops
+    return os.readlink(path)  # noqa: PTH115
 
-LINK_TARGET=
-if [ -L "${TARGET_DIR}" ]; then
-    LINK_TARGET="$(readlink -f "${TARGET_DIR}")"
-fi
 
-if [[ "${LINK_TARGET}" == "${SOURCE}" ]]; then
-    _rmlink "${TARGET_DIR}"
-else
-    _info "Linking module '${MODULE}' locally"
-    ln -sfn "${SOURCE}" "${TARGET_DIR}"
-fi
+def _warn_if_dirty(path: Path, /) -> None:
+    target = path.resolve()
+    if (target / '.git').exists():
+        # Fixed Git command resolved from the user's PATH
+        status = subprocess.check_output(  # noqa: S603
+            ['git', '--no-optional-locks', '-C', target, 'status', '--porcelain'],  # noqa: S607
+        )
+        if status:
+            _report(f'Warning: {target} has uncommitted changes', style='yellow')
+
+
+def _set_target(path: Path, target: str, state: _State, /, *, dry_run: bool) -> None:
+    if state is _State.OCCUPIED:
+        message = f'{path} exists and is not a symlink'
+        raise _NixlinkError(message)
+    if state is not _State.MISSING and _raw_target(path) == target:
+        return
+    if state is _State.LOCAL:
+        _warn_if_dirty(path)
+    _report(f'Link {path} -> {target}')
+    if dry_run:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if state is _State.MISSING:
+        path.symlink_to(target)
+    else:
+        # Keep the existing link usable until the replacement is ready
+        with TemporaryDirectory(dir=path.parent) as directory:
+            replacement = Path(directory) / 'link'
+            replacement.symlink_to(target)
+            replacement.replace(path)
+
+
+def _clean(links: Mapping[str, _Link], /, *, dry_run: bool) -> None:
+    for link in links.values():
+        if link.state() is _State.LOCAL:
+            _warn_if_dirty(link.path)
+            _report(f'Remove {link.path} -> {link.path.readlink()}')
+            if not dry_run:
+                link.path.unlink()
+
+
+def _read_stash(stash: Path, links: Mapping[str, _Link], /) -> dict[str, str]:
+    content = stash.read_text(encoding='utf-8')
+    if content.lstrip().startswith('{'):
+        entries: dict[str, str] = TypeAdapter(
+            dict[str, Annotated[str, Field(min_length=1, pattern=r'^[^\x00]+$')]],
+        ).validate_json(content)
+        for name in entries:
+            if name not in links:
+                message = f'{stash} contains an unconfigured destination {name!r}'
+                raise _NixlinkError(message)
+        return entries
+
+    # Legacy stashes recorded the basename of each resolved local target
+    entries = {}
+    for name in content.splitlines():
+        matches = {
+            key: str(link.source)
+            for key, link in links.items()
+            if link.source and link.source.name == name
+        }
+        if len(matches) != 1:
+            message = f'Stash entry {name!r} in {stash} matches {len(matches)} configured sources'
+            raise _NixlinkError(message)
+        entries.update(matches)
+    return entries
+
+
+def _push(stash: Path, links: Mapping[str, _Link], /, *, dry_run: bool) -> bool:
+    entries = _read_stash(stash, links) if stash.exists() else {}
+    previously_saved = bool(entries)
+    for name, link in links.items():
+        if link.state() is _State.LOCAL:
+            entries[name] = _raw_target(link.path)
+    _report(f'Save {len(entries)} local links to {stash}')
+    if dry_run:
+        return previously_saved
+    with TemporaryDirectory(dir=stash.parent) as directory:
+        snapshot = Path(directory) / stash.name
+        snapshot.write_text(json.dumps(entries, indent=2) + '\n', encoding='utf-8')
+        snapshot.replace(stash)
+    return bool(entries)
+
+
+def _pop(stash: Path, links: Mapping[str, _Link], /, *, dry_run: bool) -> bool:
+    if not stash.is_file():
+        message = f'No stashed links in {stash}'
+        raise _NixlinkError(message)
+    entries = _read_stash(stash, links)
+    for name, target in entries.items():
+        link = links[name]
+        state = link.state()
+        if state is _State.LOCAL:
+            if link.path.resolve() == (link.path.parent / target).resolve():
+                continue
+            message = f'{link.path} points to {link.path.readlink()}, but the stash holds {target}'
+            raise _NixlinkError(message)
+        _set_target(link.path, target, state, dry_run=dry_run)
+    _report(f'Remove restored stash {stash}')
+    if not dry_run:
+        stash.unlink()
+    return bool(entries)
+
+
+class _Action(StrEnum):
+    LOCAL = 'local'
+    STORE = 'store'
+    TOGGLE = 'toggle'
+    CLEAN = 'clean'
+    PUSH = 'push'
+    POP = 'pop'
+
+
+class _Command(BaseModel):
+    model_config = ConfigDict(frozen=True, extra='forbid')
+    action: _Action
+    name: str | None = None
+    dry_run: bool
+    exit_code: bool = False
+
+
+class _Parser(argparse.ArgumentParser):
+    @override
+    def error(self, message: str) -> Never:
+        # Exit status 2 signals a successful operation on a nonempty stash
+        self.print_usage(sys.stderr)
+        _report(f'{self.prog}: error: {message}', style='bold red')
+        self.exit(1)
+
+
+def _command() -> _Command:
+    stash_options = _Parser(add_help=False)
+    stash_options.add_argument(
+        '--exit-code',
+        action='store_true',
+        default=argparse.SUPPRESS,
+        help='return 2 when stash push or pop succeeds with saved links, or 0 for an empty stash',
+    )
+    parser = _Parser(
+        description=__doc__,
+        parents=[stash_options],
+        epilog='A module name or home path alone toggles its link.',
+    )
+    parser.add_argument('--dry-run', action='store_true', help='preview changes')
+    commands = parser.add_subparsers(dest='action', required=True)
+    for action, help_text in (
+        (_Action.LOCAL, 'use the local checkout'),
+        (_Action.STORE, 'use the active Home Manager generation'),
+        (_Action.TOGGLE, 'switch between the local checkout and Home Manager'),
+    ):
+        command = commands.add_parser(action, help=help_text)
+        command.add_argument('name', help='module name or path relative to your home directory')
+    commands.add_parser(_Action.CLEAN, help='remove local symlinks before a rebuild')
+    stash = commands.add_parser(
+        'stash',
+        parents=[stash_options],
+        help='save or restore local symlinks',
+    )
+    actions = stash.add_subparsers(dest='action', required=True)
+    for action, help_text in (
+        (_Action.PUSH, 'remember local links and leave them in place'),
+        (_Action.POP, 'restore the saved links and consume the stash'),
+    ):
+        actions.add_parser(action, parents=[stash_options], help=help_text)
+
+    arguments = sys.argv[1:]
+    for index, argument in enumerate(arguments):
+        if argument == '--' or not argument.startswith('-'):
+            if argument not in commands.choices:
+                arguments.insert(index, _Action.TOGGLE)
+            break
+    command = _Command.model_validate(vars(parser.parse_args(arguments)))
+    if command.exit_code and command.action not in (_Action.PUSH, _Action.POP):
+        parser.error('--exit-code requires a stash operation')
+    return command
+
+
+def _select_link(name: str, links: Mapping[str, _Link], checkout: Path, /) -> _Link:
+    if name in links:
+        return links[name]
+    matches = [link for link in links.values() if link.source == checkout / name]
+    if len(matches) != 1 or Path(name).name != name:
+        message = f'Expected a configured home path or unique module name, got {name!r}'
+        raise _NixlinkError(message)
+    return matches[0]
+
+
+def _run(settings: _Settings, command: _Command, /, *, dry_run: bool) -> int:
+    links = _configured_links(settings)
+    had_stashed_links = False
+    match command.action:
+        case _Action.CLEAN:
+            _clean(links, dry_run=dry_run)
+        case _Action.PUSH:
+            had_stashed_links = _push(settings.stash, links, dry_run=dry_run)
+        case _Action.POP:
+            had_stashed_links = _pop(settings.stash, links, dry_run=dry_run)
+        case _Action.LOCAL | _Action.STORE | _Action.TOGGLE:
+            if command.name is None:
+                message = f'{command.action} requires a module name or home path'
+                raise _NixlinkError(message)
+            link = _select_link(command.name, links, settings.checkout)
+            state = link.state()
+            if command.action is _Action.STORE or (
+                command.action is _Action.TOGGLE and state is _State.LOCAL
+            ):
+                target = settings.store_target(link.path)
+            elif link.source is not None and link.source.exists():
+                target = link.source
+            else:
+                message = f'No local checkout source exists for {link.path}'
+                raise _NixlinkError(message)
+            _set_target(link.path, str(target), state, dry_run=dry_run)
+    return 2 if command.exit_code and had_stashed_links else 0
+
+
+def main() -> int:
+    command = _command()
+    settings = _Settings()
+    if command.dry_run or settings.dry_run:
+        _report('Dry run', style='cyan')
+        return _run(settings, command, dry_run=True)
+    cache = settings.stash.parent
+    cache.mkdir(parents=True, exist_ok=True)
+    with (cache / 'lock').open('a', encoding='utf-8') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _run(settings, command, dry_run=False)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as error:
+        reason = f'{error.cmd[0]} exited with status {error.returncode}'
+    except (_NixlinkError, OSError, ValidationError) as error:
+        reason = str(error)
+    _report(f'nixlink: {reason}', style='bold red')
+    sys.exit(1)
