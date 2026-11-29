@@ -135,8 +135,22 @@ class _State(StrEnum):
     LOCAL = 'local'
     OCCUPIED = 'not a symlink'
 
+    def _color(self) -> str:
+        if self is _State.LOCAL:
+            return 'magenta'
+        if self is _State.STORE:
+            return 'cyan'
+        if self is _State.NIX:
+            return 'blue'
+        if self is _State.MISSING:
+            return 'red'
+        return 'yellow'
+
+    def styled_text(self, /) -> str:
+        return f'[{self._color()}]{self.value}[/{self._color()}]'
+
     def styled_target(self, target: str, /) -> tuple[str, str]:
-        return target, 'cyan' if self is _State.STORE else 'magenta'
+        return target, self._color()
 
 
 def _points_into(target: Path, root: Path, /) -> bool:
@@ -291,8 +305,8 @@ def _status(links: Mapping[str, _Link], /) -> None:
         link = links[name]
         path = str(link.path)
         state = link.state()
+        padding = ' ' * (path_width - cell_len(path))
         if state in (_State.LOCAL, _State.STORE, _State.NIX):
-            padding = ' ' * (path_width - cell_len(path))
             _report(
                 f'{path}{padding} ',
                 state.styled_target(_raw_target(link.path)),
@@ -300,7 +314,7 @@ def _status(links: Mapping[str, _Link], /) -> None:
                 stderr=False,
             )
         else:
-            label = f'{state}  {path}'
+            label = f'{path}{padding} {state.styled_text()}'
             print(label)
 
 
