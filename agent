@@ -63,19 +63,50 @@ else
     _fatal "Unknown agent: $AGENT"
 fi
 
-MOUNTS=()
-if [ -f ".agents/mounts" ]; then
-    while IFS= read -r line; do
-        MOUNTS+=("$line")
-    done <".agents/mounts"
-fi
-
 if sbx inspect "$NAME" >/dev/null 2>&1; then
     exec sbx run \
         --name "$NAME" \
         ${SBX_ARGS[@]+"${SBX_ARGS[@]}"} \
         -- ${AGENT_ARGS[@]+"${AGENT_ARGS[@]}"} "$@"
 else
+    # home directory of the sandbox user, used for "~" in mount targets
+    SANDBOX_HOME="/home/agent"
+
+    # Each line of .agents/mounts is PATH[:TARGET][:ro]. A leading "~" in PATH
+    # expands to the host home, in TARGET to the sandbox home.
+    MOUNTS=()
+    PATH_CUR="${PWD}"
+    while true; do
+        if [ -f "${PATH_CUR}/.agents/mounts" ]; then
+            while IFS= read -r line; do
+                [[ -z $line ]] && continue
+                IFS=: read -r -a parts <<<"$line"
+                if [[ ${#parts[@]} -lt 2 ]]; then
+                    parts[1]="${parts[0]/#\~/$SANDBOX_HOME}"
+                    parts[2]=""
+                elif [[ ${#parts[@]} -lt 3 ]] && [[ ${parts[1]} == ro ]]; then
+                    parts[1]="${parts[0]/#\~/$SANDBOX_HOME}"
+                    parts[2]="ro"
+                else
+                    parts[1]="${parts[1]/#\~/$SANDBOX_HOME}"
+                    parts[2]="${parts[2]:-}"
+                fi
+
+                parts[0]="${parts[0]/#\~/$HOME}"
+
+                parts[0]="$(realpath "${parts[0]}")"
+                mount="$(
+                    IFS=:
+                    printf %s "${parts[*]}" | sed 's/:$//'
+                )"
+                _info "Adding mount for ${mount}"
+                MOUNTS+=("${mount}")
+            done <"${PATH_CUR}/.agents/mounts"
+        fi
+        [ "${PATH_CUR}" = "/" ] && break
+        PATH_CUR="$(dirname "${PATH_CUR}")"
+    done
+
     exec sbx run \
         "${AGENT}" \
         --name "$NAME" \
