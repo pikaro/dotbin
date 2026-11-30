@@ -35,8 +35,6 @@ echo "{\"cwd\":\"$ROOT\",\"session_id\":null}" |
 
 AGENT_ARGS=()
 
-set -x
-
 _claude() {
     AGENT_ARGS+=("--append-system-prompt-file" "$SIDE/contract.md")
     CONFIG_DIR="/etc/claude-code"
