@@ -15,7 +15,8 @@ shift
 ROOT="$PWD"
 CACHE_ROOT="$HOME/.cache/agents"
 SLUG="$(_slugify "$ROOT")"
-NAME="${AGENT}-${SLUG}"
+# sbx names are limited to 63 characters
+NAME="${AGENT}-$(_truncate "$SLUG" $((63 - ${#AGENT} - 1)) prefix)"
 HASH="$(printf %s "$ROOT" | sha256sum | cut -c1-12)"
 SIDE="${CACHE_ROOT}/${HASH}"
 CONTRACT="${SIDE}/contract.md"
@@ -34,10 +35,48 @@ echo "{\"cwd\":\"$ROOT\",\"session_id\":null}" |
     "$HOME/.config/agents/hooks/inject-contract" "$SIDE/contract.md"
 
 AGENT_ARGS=()
+MOUNTS=()
+
+_parse_mount() {
+    local line="$1"
+
+    IFS=: read -r -a parts <<<"$line"
+    if [[ ${#parts[@]} -lt 2 ]]; then
+        parts[1]="${parts[0]/#\~/$SANDBOX_HOME}"
+        parts[2]=""
+    elif [[ ${#parts[@]} -lt 3 ]] && [[ ${parts[1]} == ro ]]; then
+        parts[1]="${parts[0]/#\~/$SANDBOX_HOME}"
+        parts[2]="ro"
+    else
+        parts[1]="${parts[1]/#\~/$SANDBOX_HOME}"
+        parts[2]="${parts[2]:-}"
+    fi
+
+    parts[0]="${parts[0]/#\~/$HOME}"
+
+    parts[0]="$(realpath "${parts[0]}")"
+    mount="$(
+        IFS=:
+        printf %s "${parts[*]}" | sed 's/:$//'
+    )"
+    _info "Adding mount for ${mount}"
+    MOUNTS+=("${mount}")
+}
 
 _claude() {
     AGENT_ARGS+=("--append-system-prompt-file" "$SIDE/contract.md")
+    # Kitty feature workarounds
+    SBX_ARGS+=("-e" "FORCE_HYPERLINK=1")
+    SBX_ARGS+=("-e" "CLAUDE_CODE_FORCE_STRIKETHROUGH=1=1")
+    SBX_ARGS+=("-e" "TERM_PROGRAM=kitty")
+    SBX_ARGS+=("-e" "CLAUDE_CODE_FORCE_SYNC_OUTPUT=1")
+    SBX_ARGS+=("-e" "COLORTERM=truecolor")
+    SBX_ARGS+=("-e" "CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1")
+    # BUG: BROKEN
+    SBX_ARGS+=("-e" "TERM=xterm-kitty")
     CONFIG_DIR="/etc/claude-code"
+    # shellcheck disable=SC2088
+    _parse_mount "~/.config/agents/skills:~/.claude/skills"
 }
 
 _codex() {
@@ -74,33 +113,12 @@ else
 
     # Each line of .agents/mounts is PATH[:TARGET][:ro]. A leading "~" in PATH
     # expands to the host home, in TARGET to the sandbox home.
-    MOUNTS=()
     PATH_CUR="${PWD}"
     while true; do
         if [ -f "${PATH_CUR}/.agents/mounts" ]; then
             while IFS= read -r line; do
                 [[ -z $line ]] && continue
-                IFS=: read -r -a parts <<<"$line"
-                if [[ ${#parts[@]} -lt 2 ]]; then
-                    parts[1]="${parts[0]/#\~/$SANDBOX_HOME}"
-                    parts[2]=""
-                elif [[ ${#parts[@]} -lt 3 ]] && [[ ${parts[1]} == ro ]]; then
-                    parts[1]="${parts[0]/#\~/$SANDBOX_HOME}"
-                    parts[2]="ro"
-                else
-                    parts[1]="${parts[1]/#\~/$SANDBOX_HOME}"
-                    parts[2]="${parts[2]:-}"
-                fi
-
-                parts[0]="${parts[0]/#\~/$HOME}"
-
-                parts[0]="$(realpath "${parts[0]}")"
-                mount="$(
-                    IFS=:
-                    printf %s "${parts[*]}" | sed 's/:$//'
-                )"
-                _info "Adding mount for ${mount}"
-                MOUNTS+=("${mount}")
+                _parse_mount "${line}"
             done <"${PATH_CUR}/.agents/mounts"
         fi
         [ "${PATH_CUR}" = "/" ] && break
@@ -110,6 +128,7 @@ else
     exec sbx run \
         "${AGENT}" \
         --name "$NAME" \
+        --static-mcp openproject \
         ${SBX_ARGS[@]+"${SBX_ARGS[@]}"} \
         "$ROOT" "${SIDE}:ro" "${CONFIG_DIR}:ro" ${MOUNTS[@]+"${MOUNTS[@]}"} \
         -- ${AGENT_ARGS[@]+"${AGENT_ARGS[@]}"} "$@"
