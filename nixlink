@@ -146,11 +146,8 @@ class _State(StrEnum):
             return 'red'
         return 'yellow'
 
-    def styled_text(self, /) -> str:
-        return f'[{self._color()}]{self.value}[/{self._color()}]'
-
-    def styled_target(self, target: str, /) -> tuple[str, str]:
-        return target, self._color()
+    def styled(self, text: str, /) -> tuple[str, str]:
+        return text, self._color()
 
 
 def _points_into(target: Path, root: Path, /) -> bool:
@@ -173,7 +170,7 @@ def _target_state(target: Path, /) -> _State:
 
 
 def _styled_target(link: Path, target: str, /) -> tuple[str, str]:
-    return _target_state(link.parent / target).styled_target(target)
+    return _target_state(link.parent / target).styled(target)
 
 
 class _Link(BaseModel):
@@ -306,16 +303,9 @@ def _status(links: Mapping[str, _Link], /) -> None:
         path = str(link.path)
         state = link.state()
         padding = ' ' * (path_width - cell_len(path))
-        if state in (_State.LOCAL, _State.STORE, _State.NIX):
-            _report(
-                f'{path}{padding} ',
-                state.styled_target(_raw_target(link.path)),
-                style='',
-                stderr=False,
-            )
-        else:
-            label = f'{path}{padding} {state.styled_text()}'
-            print(label)
+        is_link = state in (_State.LOCAL, _State.STORE, _State.NIX)
+        text = _raw_target(link.path) if is_link else state.value
+        _report(f'{path}{padding} ', state.styled(text), style='', stderr=False)
 
 
 def _read_stash(stash: Path, links: Mapping[str, _Link], /) -> dict[str, str]:
@@ -374,7 +364,7 @@ def _pop(stash: Path, links: Mapping[str, _Link], /, *, dry_run: bool) -> bool:
                 continue
             parts = (
                 f'{link.path} points to ',
-                state.styled_target(_raw_target(link.path)),
+                state.styled(_raw_target(link.path)),
                 ', but the stash holds ',
                 _styled_target(link.path, target),
             )
