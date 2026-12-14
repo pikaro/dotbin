@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2088
+
+set -eEuo pipefail
 
 CODEX_MODEL="6.2-astra"
 
@@ -20,6 +23,9 @@ NAME="${AGENT}-$(_truncate "$SLUG" $((63 - ${#AGENT} - 1)) prefix)"
 HASH="$(printf %s "$ROOT" | sha256sum | cut -c1-12)"
 SIDE="${CACHE_ROOT}/${HASH}"
 CONTRACT="${SIDE}/contract.md"
+# home directory of the sandbox user, used for "~" in mount targets
+SANDBOX_HOME="/home/agent"
+
 mkdir -p "$SIDE"
 
 SBX_ARGS=()
@@ -36,6 +42,9 @@ echo "{\"cwd\":\"$ROOT\",\"session_id\":null}" |
 
 AGENT_ARGS=()
 MOUNTS=()
+
+# shared Python modules of agents/lib, mounted into new sandboxes below
+SBX_ARGS+=("-e" "PYTHONPATH=/opt/agents/lib")
 
 _parse_mount() {
     local line="$1"
@@ -61,10 +70,32 @@ _parse_mount() {
     )"
     _info "Adding mount for ${mount}"
     MOUNTS+=("${mount}")
+
+    echo "${MOUNTS[@]}" >/dev/stderr
+}
+
+# Prints the memo space titles of every .agents/memos from / down to the
+# project root, outermost file first, without comments, blank lines or duplicates.
+_collect_memo_spaces() {
+    local dirs=() path_cur="$PWD" dir
+    while true; do
+        dirs=("${path_cur}" ${dirs[@]+"${dirs[@]}"})
+        [ "${path_cur}" = "/" ] && break
+        path_cur="$(dirname "${path_cur}")"
+    done
+    for dir in "${dirs[@]}"; do
+        [ -f "${dir}/.agents/memos" ] || continue
+        sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "${dir}/.agents/memos" |
+            grep -v -e '^$' -e '^#' || true
+    done | awk '!seen[$0]++'
 }
 
 _claude() {
+    _parse_mount "~/.config/agents/skills:/opt/agents/.claude/skills"
     AGENT_ARGS+=("--append-system-prompt-file" "$SIDE/contract.md")
+    AGENT_ARGS+=("--add-dir" "/opt/agents")
+    _collect_memo_spaces >"$SIDE/memos"
+    SBX_ARGS+=("-e" "AGENTS_MEMOS=${SIDE}/memos")
     # Kitty feature workarounds
     SBX_ARGS+=("-e" "FORCE_HYPERLINK=1")
     SBX_ARGS+=("-e" "CLAUDE_CODE_FORCE_STRIKETHROUGH=1=1")
@@ -74,9 +105,7 @@ _claude() {
     SBX_ARGS+=("-e" "CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1")
     # BUG: BROKEN
     SBX_ARGS+=("-e" "TERM=xterm-kitty")
-    CONFIG_DIR="/etc/claude-code"
-    # shellcheck disable=SC2088
-    _parse_mount "~/.config/agents/skills:~/.claude/skills"
+    _parse_mount "~/.config/agents/config/claude:/etc/claude-code:ro"
 }
 
 _codex() {
@@ -85,13 +114,14 @@ _codex() {
     jq -er '.models[] | select(.slug == "gpt-" + $model) | .model_messages.instructions_template' \
         --arg "model" "${CODEX_MODEL}" \
         ~/.codex/models_cache.json >"${CONTRACT}" || {
-        _fatal "Failed to extract instructions_template from ~/.codex/models_cache.json"
-    }
+            _fatal "Failed to extract instructions_template from ~/.codex/models_cache.json"
+        }
     cat "${BAK}" >>"${CONTRACT}"
     rm "${BAK}"
 
     AGENT_ARGS+=("-c" "model_instructions_file=${CONTRACT}")
-    CONFIG_DIR="/etc/codex"
+
+    _parse_mount "~/.config/agents/config/codex:/etc/codex:ro"
 }
 
 if [[ "$AGENT" == "claude" ]]; then
@@ -108,8 +138,9 @@ if sbx inspect "$NAME" >/dev/null 2>&1; then
         ${SBX_ARGS[@]+"${SBX_ARGS[@]}"} \
         -- ${AGENT_ARGS[@]+"${AGENT_ARGS[@]}"} "$@"
 else
-    # home directory of the sandbox user, used for "~" in mount targets
-    SANDBOX_HOME="/home/agent"
+    # shellcheck disable=SC2088
+    _parse_mount "~/.config/agents/scripts:/opt/agents/scripts:ro"
+    _parse_mount "~/.config/agents/lib:/opt/agents/lib:ro"
 
     # Each line of .agents/mounts is PATH[:TARGET][:ro]. A leading "~" in PATH
     # expands to the host home, in TARGET to the sandbox home.
@@ -125,11 +156,14 @@ else
         PATH_CUR="$(dirname "${PATH_CUR}")"
     done
 
+    set -x
+
     exec sbx run \
         "${AGENT}" \
         --name "$NAME" \
         --static-mcp openproject \
+        --static-mcp memos \
         ${SBX_ARGS[@]+"${SBX_ARGS[@]}"} \
-        "$ROOT" "${SIDE}:ro" "${CONFIG_DIR}:ro" ${MOUNTS[@]+"${MOUNTS[@]}"} \
+        "$ROOT" "${SIDE}:ro" ${MOUNTS[@]+"${MOUNTS[@]}"} \
         -- ${AGENT_ARGS[@]+"${AGENT_ARGS[@]}"} "$@"
 fi
