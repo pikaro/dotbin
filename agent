@@ -70,8 +70,6 @@ _parse_mount() {
     )"
     _info "Adding mount for ${mount}"
     MOUNTS+=("${mount}")
-
-    echo "${MOUNTS[@]}" >/dev/stderr
 }
 
 # Prints the memo space titles of every .agents/memos from / down to the
@@ -114,8 +112,8 @@ _codex() {
     jq -er '.models[] | select(.slug == "gpt-" + $model) | .model_messages.instructions_template' \
         --arg "model" "${CODEX_MODEL}" \
         ~/.codex/models_cache.json >"${CONTRACT}" || {
-            _fatal "Failed to extract instructions_template from ~/.codex/models_cache.json"
-        }
+        _fatal "Failed to extract instructions_template from ~/.codex/models_cache.json"
+    }
     cat "${BAK}" >>"${CONTRACT}"
     rm "${BAK}"
 
