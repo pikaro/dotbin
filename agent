@@ -72,18 +72,18 @@ _parse_mount() {
     MOUNTS+=("${mount}")
 }
 
-# Prints the memo space titles of every .agents/memos from / down to the
-# project root, outermost file first, without comments, blank lines or duplicates.
-_collect_memo_spaces() {
-    local dirs=() path_cur="$PWD" dir
+# Prints the lines of every .agents/<name> from / down to the project root,
+# outermost file first, without comments, blank lines or duplicates.
+_collect_agents_lines() {
+    local name="$1" dirs=() path_cur="$PWD" dir
     while true; do
         dirs=("${path_cur}" ${dirs[@]+"${dirs[@]}"})
         [ "${path_cur}" = "/" ] && break
         path_cur="$(dirname "${path_cur}")"
     done
     for dir in "${dirs[@]}"; do
-        [ -f "${dir}/.agents/memos" ] || continue
-        sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "${dir}/.agents/memos" |
+        [ -f "${dir}/.agents/${name}" ] || continue
+        sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "${dir}/.agents/${name}" |
             grep -v -e '^$' -e '^#' || true
     done | awk '!seen[$0]++'
 }
@@ -92,7 +92,7 @@ _claude() {
     _parse_mount "~/.config/agents/skills:/opt/agents/.claude/skills"
     AGENT_ARGS+=("--append-system-prompt-file" "$SIDE/contract.md")
     AGENT_ARGS+=("--add-dir" "/opt/agents")
-    _collect_memo_spaces >"$SIDE/memos"
+    _collect_agents_lines memos >"$SIDE/memos"
     SBX_ARGS+=("-e" "AGENTS_MEMOS=${SIDE}/memos")
     # Kitty feature workarounds
     SBX_ARGS+=("-e" "FORCE_HYPERLINK=1")
@@ -154,13 +154,24 @@ else
         PATH_CUR="$(dirname "${PATH_CUR}")"
     done
 
+    # Each line of .agents/mcp names a static MCP server, in addition to the
+    # defaults.
+    STATIC_MCP_ARGS=()
+    while IFS= read -r server; do
+        STATIC_MCP_ARGS+=("--static-mcp" "${server}")
+    done < <(
+        {
+            printf '%s\n' memos
+            _collect_agents_lines mcp
+        } | awk '!seen[$0]++'
+    )
+
     set -x
 
     exec sbx run \
         "${AGENT}" \
         --name "$NAME" \
-        --static-mcp openproject \
-        --static-mcp memos \
+        "${STATIC_MCP_ARGS[@]}" \
         ${SBX_ARGS[@]+"${SBX_ARGS[@]}"} \
         "$ROOT" "${SIDE}:ro" ${MOUNTS[@]+"${MOUNTS[@]}"} \
         -- ${AGENT_ARGS[@]+"${AGENT_ARGS[@]}"} "$@"
