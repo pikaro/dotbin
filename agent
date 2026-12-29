@@ -1,178 +1,236 @@
-#!/usr/bin/env bash
-# shellcheck disable=SC2088
+#!/usr/bin/env python3
+"""Usage: agent {claude,codex} [SBX_ARGS... --] [AGENT_ARGS...]
 
-set -eEuo pipefail
+Without a separator all arguments go to the agent. Examples:
 
-CODEX_MODEL="6.2-astra"
+    agent claude --resume
+    agent codex -- --model my-model
 
-# shellcheck source=../dotinc/entrypoint.sh
-source "${HOME}/.local/shell-include/entrypoint.sh"
+Requires Python 3.9+, local sbx with shell and mixin support, and the original
+~/.config/agents layout. Both CLIs share a sandbox named after the working
+directory. If the name exceeds 63 characters, the launcher keeps the last
+54 characters and prefixes them with eight hexadecimal digits and a hyphen.
+Supply extra mounts, static MCP servers and toolchain kits at creation time.
+Existing agent-specific sandboxes are left untouched.
 
-if [ "$#" -lt 1 ]; then
-    _fatal "Usage: $0 <agent> [args...]"
-fi
+CODEX_MODEL selects only the template from ~/.codex/models_cache.json.
+The mounted configuration and CLI arguments control the actual model.
+"""
 
-AGENT="$1"
-shift
+from __future__ import annotations
 
-ROOT="$PWD"
-CACHE_ROOT="$HOME/.cache/agents"
-SLUG="$(_slugify "$ROOT")"
-# sbx names are limited to 63 characters
-NAME="${AGENT}-$(_truncate "$SLUG" $((63 - ${#AGENT} - 1)) prefix)"
-HASH="$(printf %s "$ROOT" | sha256sum | cut -c1-12)"
-SIDE="${CACHE_ROOT}/${HASH}"
-CONTRACT="${SIDE}/contract.md"
-# home directory of the sandbox user, used for "~" in mount targets
-SANDBOX_HOME="/home/agent"
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
 
-mkdir -p "$SIDE"
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
-SBX_ARGS=()
-for ((i = 1; i <= $#; i++)); do
-    if [[ ${!i} == -- ]]; then
-        SBX_ARGS=("${@:1:i-1}")
-        shift "$i"
-        break
-    fi
-done
+CODEX_MODEL = '6.3-astra'
+HOME = Path.home()
+CONFIG = HOME / '.config/agents'
+SANDBOX_HOME = '/home/agent'
+SANDBOX_NAME_LIMIT = 63
 
-echo "{\"cwd\":\"$ROOT\",\"session_id\":null}" |
-    "$HOME/.config/agents/hooks/inject-contract" "$SIDE/contract.md"
-
-AGENT_ARGS=()
-MOUNTS=()
-
-# shared Python modules of agents/lib, mounted into new sandboxes below
-SBX_ARGS+=("-e" "PYTHONPATH=/opt/agents/lib")
-
-_parse_mount() {
-    local line="$1"
-
-    IFS=: read -r -a parts <<<"$line"
-    if [[ ${#parts[@]} -lt 2 ]]; then
-        parts[1]="${parts[0]/#\~/$SANDBOX_HOME}"
-        parts[2]=""
-    elif [[ ${#parts[@]} -lt 3 ]] && [[ ${parts[1]} == ro ]]; then
-        parts[1]="${parts[0]/#\~/$SANDBOX_HOME}"
-        parts[2]="ro"
-    else
-        parts[1]="${parts[1]/#\~/$SANDBOX_HOME}"
-        parts[2]="${parts[2]:-}"
-    fi
-
-    parts[0]="${parts[0]/#\~/$HOME}"
-
-    parts[0]="$(realpath "${parts[0]}")"
-    mount="$(
-        IFS=:
-        printf %s "${parts[*]}" | sed 's/:$//'
-    )"
-    _info "Adding mount for ${mount}"
-    MOUNTS+=("${mount}")
+CLAUDE_ENV = {
+    'FORCE_HYPERLINK': '1',
+    'CLAUDE_CODE_FORCE_STRIKETHROUGH': '1=1',
+    'TERM_PROGRAM': 'kitty',
+    'CLAUDE_CODE_FORCE_SYNC_OUTPUT': '1',
+    'COLORTERM': 'truecolor',
+    'CLAUDE_CODE_FORCE_TERMINAL_IMAGES': '1',
+    'TERM': 'xterm-kitty',
 }
 
-# Prints the lines of every .agents/<name> from / down to the project root,
-# outermost file first, without comments, blank lines or duplicates.
-_collect_agents_lines() {
-    local name="$1" dirs=() path_cur="$PWD" dir
-    while true; do
-        dirs=("${path_cur}" ${dirs[@]+"${dirs[@]}"})
-        [ "${path_cur}" = "/" ] && break
-        path_cur="$(dirname "${path_cur}")"
-    done
-    for dir in "${dirs[@]}"; do
-        [ -f "${dir}/.agents/${name}" ] || continue
-        sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "${dir}/.agents/${name}" |
-            grep -v -e '^$' -e '^#' || true
-    done | awk '!seen[$0]++'
-}
 
-_claude() {
-    _parse_mount "~/.config/agents/skills:/opt/agents/.claude/skills"
-    AGENT_ARGS+=("--append-system-prompt-file" "$SIDE/contract.md")
-    AGENT_ARGS+=("--add-dir" "/opt/agents")
-    _collect_agents_lines memos >"$SIDE/memos"
-    SBX_ARGS+=("-e" "AGENTS_MEMOS=${SIDE}/memos")
-    # Kitty feature workarounds
-    SBX_ARGS+=("-e" "FORCE_HYPERLINK=1")
-    SBX_ARGS+=("-e" "CLAUDE_CODE_FORCE_STRIKETHROUGH=1=1")
-    SBX_ARGS+=("-e" "TERM_PROGRAM=kitty")
-    SBX_ARGS+=("-e" "CLAUDE_CODE_FORCE_SYNC_OUTPUT=1")
-    SBX_ARGS+=("-e" "COLORTERM=truecolor")
-    SBX_ARGS+=("-e" "CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1")
-    # BUG: BROKEN
-    SBX_ARGS+=("-e" "TERM=xterm-kitty")
-    _parse_mount "~/.config/agents/config/claude:/etc/claude-code:ro"
-}
+def split_args(args: list[str]) -> tuple[list[str], list[str]]:
+    if '--' not in args:
+        return [], args
+    separator = args.index('--')
+    return args[:separator], args[separator + 1 :]
 
-_codex() {
-    BAK="${CONTRACT}.bak"
-    mv "${CONTRACT}" "${BAK}"
-    jq -er '.models[] | select(.slug == "gpt-" + $model) | .model_messages.instructions_template' \
-        --arg "model" "${CODEX_MODEL}" \
-        ~/.codex/models_cache.json >"${CONTRACT}" || {
-        _fatal "Failed to extract instructions_template from ~/.codex/models_cache.json"
-    }
-    cat "${BAK}" >>"${CONTRACT}"
-    rm "${BAK}"
 
-    AGENT_ARGS+=("-c" "model_instructions_file=${CONTRACT}")
+def project_root() -> Path:
+    # Logical path, including symlinks, for sandbox names and cache keys
+    cwd = Path.cwd()
+    logical = Path(os.environ.get('PWD', ''))
+    if logical.is_absolute() and logical.samefile(cwd):
+        return logical
+    return cwd
 
-    _parse_mount "~/.config/agents/config/codex:/etc/codex:ro"
-}
 
-if [[ "$AGENT" == "claude" ]]; then
-    _claude
-elif [[ "$AGENT" == "codex" ]]; then
-    _codex
-else
-    _fatal "Unknown agent: $AGENT"
-fi
+def lines(root: Path, name: str) -> Generator[str]:
+    """Read inherited configuration, outermost first, keeping the first occurrence."""
+    seen = set()
+    for directory in (*reversed(root.parents), root):
+        path = directory / '.agents' / name
+        if path.is_file():
+            for raw in path.read_text().splitlines():
+                line = raw.strip()
+                if line and not line.startswith('#') and line not in seen:
+                    seen.add(line)
+                    yield line
 
-if sbx inspect "$NAME" >/dev/null 2>&1; then
-    exec sbx run \
-        --name "$NAME" \
-        ${SBX_ARGS[@]+"${SBX_ARGS[@]}"} \
-        -- ${AGENT_ARGS[@]+"${AGENT_ARGS[@]}"} "$@"
-else
-    # shellcheck disable=SC2088
-    _parse_mount "~/.config/agents/scripts:/opt/agents/scripts:ro"
-    _parse_mount "~/.config/agents/lib:/opt/agents/lib:ro"
 
-    # Each line of .agents/mounts is PATH[:TARGET][:ro]. A leading "~" in PATH
-    # expands to the host home, in TARGET to the sandbox home.
-    PATH_CUR="${PWD}"
-    while true; do
-        if [ -f "${PATH_CUR}/.agents/mounts" ]; then
-            while IFS= read -r line; do
-                [[ -z $line ]] && continue
-                _parse_mount "${line}"
-            done <"${PATH_CUR}/.agents/mounts"
-        fi
-        [ "${PATH_CUR}" = "/" ] && break
-        PATH_CUR="$(dirname "${PATH_CUR}")"
-    done
+def mount(spec: str) -> str:
+    """Resolve PATH[:TARGET][:ro] with distinct host and sandbox homes."""
+    fields = spec.split(':')
+    source = fields[0]
+    readonly = len(fields) > 1 and fields[-1] == 'ro'
+    if readonly:
+        fields.pop()
+    if not source or len(fields) > 2:  # noqa: PLR2004 - source and optional target
+        _err = f'Invalid mount {spec!r}'
+        raise ValueError(_err)
+    target = fields[1] if len(fields) > 1 else source
+    if target.startswith('~'):
+        target = SANDBOX_HOME + target[1:]
+    if source.startswith('~'):
+        source = str(HOME) + source[1:]
+    host = Path(source)
+    host.parent.resolve(strict=True)
+    return f'{host.resolve()}:{target}' + (':ro' if readonly else '')
 
-    # Each line of .agents/mcp names a static MCP server, in addition to the
-    # defaults.
-    STATIC_MCP_ARGS=()
-    while IFS= read -r server; do
-        STATIC_MCP_ARGS+=("--static-mcp" "${server}")
-    done < <(
-        {
-            printf '%s\n' memos
-            _collect_agents_lines mcp
-        } | awk '!seen[$0]++'
+
+def project_mounts(root: Path) -> Generator[str]:
+    # Project mounts before inherited mounts
+    for directory in (root, *root.parents):
+        path = directory / '.agents/mounts'
+        if path.is_file():
+            for line in path.read_text().splitlines():
+                if line:
+                    yield mount(line)
+
+
+def instructions() -> str:
+    cache = HOME / '.codex/models_cache.json'
+    slug = 'gpt-' + CODEX_MODEL
+    for model in json.loads(cache.read_text())['models']:
+        if model.get('slug') == slug:
+            template = (model.get('model_messages') or {}).get('instructions_template')
+            if isinstance(template, str) and template:
+                return template
+    _err = f'No instructions_template for {slug} in {cache}'
+    raise ValueError(_err)
+
+
+def prepare_agent(root: Path, side: Path, agent: str) -> list[str]:
+    contract = side / f'contract-{agent}.md'
+    template = instructions() if agent == 'codex' else None
+    subprocess.run(  # noqa: S603 - fixed hook path with the project path passed as JSON
+        [CONFIG / 'hooks/inject-contract', contract],
+        input=json.dumps({'cwd': str(root), 'session_id': None}) + '\n',
+        text=True,
+        check=True,
+    )
+    if template is not None:
+        contract.write_bytes(template.encode() + b'\n' + contract.read_bytes())
+        return ['-c', f'model_instructions_file={contract}']
+
+    return ['--append-system-prompt-file', str(contract), '--add-dir', '/opt/agents']
+
+
+def creation_args(root: Path) -> list[str]:
+    args = ['shell', '--kit', 'sbx/claude-mixin:latest', '--kit', 'sbx/codex-mixin:latest']
+    for server in dict.fromkeys(['memos', *lines(root, 'mcp')]):
+        args.extend(['--static-mcp', server])
+    return args
+
+
+def workspaces(root: Path, side: Path) -> list[str]:
+    return [
+        str(root),
+        f'{side}:ro',
+        mount('~/.config/agents/skills:/opt/agents/.claude/skills'),
+        mount('~/.config/agents/skills/openproject-planning:~/.codex/skills/openproject-planning:ro'),
+        mount('~/.config/agents/config/claude:/etc/claude-code:ro'),
+        mount('~/.config/agents/config/codex:/etc/codex:ro'),
+        mount('~/.config/agents/scripts:/opt/agents/scripts:ro'),
+        mount('~/.config/agents/lib:/opt/agents/lib:ro'),
+        *project_mounts(root),
+    ]
+
+
+def sandbox_name(root: Path) -> str:
+    slug = re.sub(rb'[^a-z0-9-]', b'-', os.fsencode(root).lower()).strip(b'-')
+    if len(slug) <= SANDBOX_NAME_LIMIT:
+        return slug.decode('ascii') or 'root'
+
+    prefix = hashlib.sha256(slug).hexdigest()[:8] + '-'
+    keep = SANDBOX_NAME_LIMIT - len(prefix)
+    return prefix + slug[-keep:].decode('ascii')
+
+
+def command(root: Path, agent: str, args: list[str]) -> list[str]:
+    key = hashlib.sha256(os.fsencode(root)).hexdigest()[:12]
+    name = sandbox_name(root)
+    side = HOME / '.cache/agents' / key
+    side.mkdir(parents=True, exist_ok=True)
+    sbx_args, agent_args = split_args(args)
+    flags = prepare_agent(root, side, agent)
+    exists = (
+        subprocess.run(  # noqa: S603 - generated sandbox name passed as one argument
+            ['sbx', 'inspect', name],  # noqa: S607 - sbx comes from the host PATH
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode
+        == 0
     )
 
-    set -x
+    memos = side / 'memos'
+    memos.write_text(''.join(f'{line}\n' for line in lines(root, 'memos')))
 
-    exec sbx run \
-        "${AGENT}" \
-        --name "$NAME" \
-        "${STATIC_MCP_ARGS[@]}" \
-        ${SBX_ARGS[@]+"${SBX_ARGS[@]}"} \
-        "$ROOT" "${SIDE}:ro" ${MOUNTS[@]+"${MOUNTS[@]}"} \
-        -- ${AGENT_ARGS[@]+"${AGENT_ARGS[@]}"} "$@"
-fi
+    env = {
+        'PYTHONPATH': '/opt/agents/lib',
+        'AGENTS_MEMOS': str(memos),
+    }
+    if agent == 'claude':
+        env.update(CLAUDE_ENV)
+
+    if not exists:
+        sbx_args = [*creation_args(root), *sbx_args, *workspaces(root, side)]
+
+    return [
+        'sbx',
+        'run',
+        '--name',
+        name,
+        *sbx_args,
+        '--',
+        '-c',
+        'exec "$@"',
+        'agents',
+        'env',
+        *(f'{key}={value}' for key, value in env.items()),
+        agent,
+        *flags,
+        *agent_args,
+    ]
+
+
+def main(argv: list[str]) -> int:
+    if argv in (['--help'], ['-h']):
+        print(__doc__)
+        return 0
+    if not argv or argv[0] not in ('claude', 'codex'):
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        cmd = command(project_root(), argv[0], argv[1:])
+        os.execvp(cmd[0], cmd)  # noqa: S606 # no shell
+    except subprocess.CalledProcessError as error:
+        print(f'agents: {error}', file=sys.stderr)
+        return error.returncode
+    except (OSError, ValueError, KeyError) as error:
+        print(f'agents: {error}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
