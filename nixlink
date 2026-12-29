@@ -17,9 +17,17 @@ from enum import StrEnum
 from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Annotated, Final, Never, override
+from typing import TYPE_CHECKING, Annotated, Final, Never, Self, override
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 try:
@@ -296,16 +304,121 @@ def _clean(settings: _Settings, links: Mapping[str, _Link], /, *, dry_run: bool)
             _set_target(link.path, str(target), state, dry_run=dry_run)
 
 
-def _status(links: Mapping[str, _Link], /) -> None:
-    path_width = max((cell_len(str(link.path)) for link in links.values()), default=0)
+class _LockedSource(BaseModel):
+    rev: str | None = None
+
+
+class _LockNode(BaseModel):
+    inputs: dict[str, str | list[str]] = Field(default_factory=dict)
+    locked: _LockedSource | None = None
+
+
+class _FlakeLock(BaseModel):
+    root: str
+    nodes: dict[str, _LockNode]
+
+    @model_validator(mode='after')
+    def _known_nodes(self) -> Self:
+        if self.root not in self.nodes:
+            message = f'The flake lock has no root node {self.root!r}'
+            raise ValueError(message)
+        for node in self.nodes[self.root].inputs.values():
+            if isinstance(node, str) and node not in self.nodes:
+                message = f'The flake lock has no node {node!r}'
+                raise ValueError(message)
+        return self
+
+
+def _locked_revisions(checkout: Path, /) -> dict[str, str]:
+    """Map each direct flake input to its locked Git revision."""
+    content = (checkout / 'nix/flake.lock').read_text(encoding='utf-8')
+    lock = _FlakeLock.model_validate_json(content)
+    revisions: dict[str, str] = {}
+    for name, node in lock.nodes[lock.root].inputs.items():
+        # Inputs that follow another input are lists and have no lock of their own
+        locked = lock.nodes[node].locked if isinstance(node, str) else None
+        if locked is not None and locked.rev is not None:
+            revisions[name] = locked.rev
+    return revisions
+
+
+class _Changes(StrEnum):
+    NONE = ''
+    CHANGED = 'changed'
+    UNCOMMITTED = 'uncommitted'
+    UNKNOWN = 'unknown revision'
+    MISSING = 'no checkout'
+
+    def styled(self) -> tuple[str, str]:
+        return self.value, 'yellow' if self in (_Changes.CHANGED, _Changes.UNCOMMITTED) else 'red'
+
+
+def _checkout_changes(
+    source: Path,
+    checkout: Path,
+    revisions: Mapping[str, str],
+    /,
+) -> tuple[_Changes, _Changes]:
+    """Compare a checkout source with its locked revision and with its own HEAD."""
+    if not source.exists():
+        return _Changes.MISSING, _Changes.MISSING
+    relative = source.relative_to(checkout)
+    name = relative.parts[0]
+    pathspec = str(relative.relative_to(name))
+    # Fixed Git commands resolved from the user's PATH
+    git = ['git', '--no-optional-locks', '-C', str(checkout / name)]
+    status = subprocess.check_output([*git, 'status', '--porcelain', '--', pathspec])  # noqa: S603
+    uncommitted = _Changes.UNCOMMITTED if status else _Changes.NONE
+
+    revision = revisions.get(name)
+    if revision is None:
+        return _Changes.UNKNOWN, uncommitted
+    known = subprocess.run(  # noqa: S603
+        [*git, 'rev-parse', '--verify', '--quiet', f'{revision}^{{commit}}'],
+        stdout=subprocess.DEVNULL,
+        check=False,
+    )
+    # Exit status 1 means the locked revision has not been fetched
+    if known.returncode == 1:
+        return _Changes.UNKNOWN, uncommitted
+    known.check_returncode()
+    # Untracked files are not part of the diff but appear in the status
+    diff = subprocess.run([*git, 'diff', '--quiet', revision, '--', pathspec], check=False)  # noqa: S603
+    if diff.returncode not in (0, 1):
+        diff.check_returncode()
+    changed = _Changes.CHANGED if diff.returncode == 1 or status else _Changes.NONE
+    return changed, uncommitted
+
+
+def _status(links: Mapping[str, _Link], checkout: Path, /) -> None:
+    revisions = _locked_revisions(checkout)
+    rows = []
     for name in sorted(links):
         link = links[name]
-        path = str(link.path)
         state = link.state()
-        padding = ' ' * (path_width - cell_len(path))
         is_link = state in (_State.LOCAL, _State.STORE, _State.NIX)
-        text = _raw_target(link.path) if is_link else state.value
-        _report(f'{path}{padding} ', state.styled(text), style='', stderr=False)
+        target = _raw_target(link.path) if is_link else state.value
+        changes = (
+            (_Changes.NONE, _Changes.NONE)
+            if link.source is None
+            else _checkout_changes(link.source, checkout, revisions)
+        )
+        rows.append((str(link.path), state.styled(target), *changes))
+    path_width = max((cell_len(row[0]) for row in rows), default=0)
+    target_width = max((cell_len(row[1][0]) for row in rows), default=0)
+    changed_width = max((cell_len(row[2].value) for row in rows), default=0)
+    for path, target, changed, uncommitted in rows:
+        _report(
+            path,
+            ' ' * (path_width - cell_len(path) + 1),
+            target,
+            ' ' * (target_width - cell_len(target[0]) + 1),
+            changed.styled(),
+            ' ' * (changed_width - cell_len(changed.value) + 1),
+            uncommitted.styled(),
+            style='',
+            stderr=False,
+        )
 
 
 def _read_stash(stash: Path, links: Mapping[str, _Link], /) -> dict[str, str]:
@@ -426,7 +539,10 @@ def _command() -> _Command:
         command = commands.add_parser(action, help=help_text)
         command.add_argument('name', help='module name or path relative to your home directory')
     commands.add_parser(_Action.CLEAN, help='restore all local overrides to the active generation')
-    commands.add_parser(_Action.STATUS, help='show the state and target of each configured link')
+    commands.add_parser(
+        _Action.STATUS,
+        help='show the target of each link and whether its checkout has changes',
+    )
     stash = commands.add_parser(
         'stash',
         parents=[stash_options],
@@ -466,7 +582,7 @@ def _run(settings: _Settings, command: _Command, /, *, dry_run: bool) -> int:
     had_stashed_links = False
     match command.action:
         case _Action.STATUS:
-            _status(links)
+            _status(links, settings.checkout)
         case _Action.CLEAN:
             _clean(settings, links, dry_run=dry_run)
         case _Action.PUSH:
